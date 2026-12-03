@@ -2,17 +2,17 @@
 
 **English** | **[简体中文](README.zh-CN.md)**
 
-RTX HDR Unlock fixes a long-standing issue that has affected NVIDIA RTX HDR since release: even when the slider allows up to **2000 nits**, the internal tone-mapping kernel clips highlights around **1000 nits**.
+RTX HDR Unlock fixes **1000-nit highlight clipping** in affected NVIDIA RTX HDR tone-mapping kernels. These kernels clip highlights around **1000 nits** even when the slider is set to **2000 nits**.
 
 This project raises the internal highlight ceiling in memory to a true **2000 nits**, while keeping NVIDIA's original Oklab gamut-mapping path and normal brightness control intact.
 
 ## What Problem This Fixes
 
-In standard RTX HDR, setting peak brightness above 1000 nits (for example **2000 nits**) still hits an internal 1.0 normalized ceiling (`1.0 = 1000 nits`). Bright highlights flatten around **1000 nits**, and bright steps near white merge into the same value.
+In affected kernels, setting peak brightness above 1000 nits (for example **2000 nits**) still hits an internal 1.0 normalized ceiling (`1.0 = 1000 nits`). Bright highlights flatten around **1000 nits**, and bright steps near white merge into the same value.
 
 With this DLL loaded:
 
-- The internal clipping ceiling becomes **2000 nits**.
+- The clipping ceiling in affected kernels increases to **2000 nits**.
 - Your actual target peak still comes from your **NVIDIA App / RTX HDR Peak Brightness** setting.
 - If your display is **2000 nits**, keep NVIDIA set to **2000**; it does **not** force every scene to 2000 nits.
 - System driver files on disk are never modified.
@@ -42,7 +42,7 @@ Or, if the game already uses an ASI Loader, rename it to any `.asi` name such as
 When the file loads, it creates `RtxHdrUnlock.log` in the same folder and clears previous log contents on every new load:
 
 - `DLL_LOADED`: the file was loaded into the process.
-- `PATCH_READY`: every RTX HDR kernel copy (`CUBIN` and `PTX`) that this GPU can run was found in the NVIDIA driver modules, verified, and patched in memory. `tier=known` means the kernel is byte-identical to one validated for this release; `tier=structural` means a newer driver build whose kernel still has exactly the expected structure.
+- `PATCH_READY` means every RTX HDR kernel copy this GPU can run passed verification. The log counts newly patched copies as `written`, previously patched copies as `already patched`, and copies with driver-managed peak brightness as `native_peak`. The `known` tier identifies byte-identical validated kernels. The `structural` tier identifies patch sites by their code structure.
 - `REJECTED`: the GPU architecture or a kernel did not match the expected structure, so nothing was changed.
 
 ### Important Notes
@@ -54,7 +54,7 @@ When the file loads, it creates `RtxHdrUnlock.log` in the same folder and clears
 
 ## How It Works
 
-NVIDIA's `truehdr_drtm` CUDA kernel receives the user's configured peak brightness, divides it by `1000.0`, and uses that normalized value during tone mapping. However, the Oklab gamut-mapping stage still contains hard-coded upper bounds for a `1000`-nit ceiling:
+NVIDIA's `truehdr_drtm` CUDA kernel receives the user's configured peak brightness, divides it by `1000.0`, and uses that normalized value during tone mapping. In affected kernels, the Oklab gamut-mapping stage uses two hard-coded upper bounds for a `1000`-nit ceiling.
 
 1. An upper domain tolerance check at `1.001` (`(1000 + 1) / 1000`).
 2. Final channel clamp instructions capped at `1.0` (`1000 / 1000`).
@@ -64,16 +64,16 @@ Because of those constants, values above `1.0` are pulled back to roughly 1000 n
 `RtxHdrUnlock.dll` fixes this in process memory before RTX HDR runs:
 
 1. In `DllMain`, it only records the module handle and writes the initial `DLL_LOADED` line to `RtxHdrUnlock.log`. It avoids heavy work inside the Windows loader lock.
-2. On the first forwarded export call (or `InitializeASI`), it locates the active NVIDIA driver folder and, **before loading anything**, scans `nvAIHDRx.dll` and `nvwgf2umx.dll` on disk for every embedded `truehdr_drtm` kernel: native **CUBIN** images (CUDA ELF, both the current and the CUDA 13 format) and **PTX** text. Nothing is tied to a driver version, file hash, or memory address.
-3. For each kernel copy this GPU can run (an SM 8.x CUBIN or the PTX), it derives the patch locations from the code itself: the 18 Oklab in-gamut tests against `1.001` (each paired with its `-0.001` test) and, on the same candidate channels, the final `min(c, 1.0)` clamps, whether compiled as compare-and-select or as a single minimum instruction. Any deviation from that structure rejects the whole patch.
-4. It preloads only the modules that hold such a kernel, confirms the loaded bytes equal the file, and changes only those upper-bound constants (tolerance to `2.001`, clamp to `2.0`): **36** per kernel in current drivers. Blob lengths, register counts, and the surrounding algorithm stay unchanged.
+2. On the first forwarded export call (or `InitializeASI`), it locates the active NVIDIA driver folder and, **before preloading driver modules**, scans `nvAIHDRx.dll` and `nvwgf2umx.dll` on disk for every embedded `truehdr_drtm` kernel, including **CUBIN** images (CUDA ELF) and **PTX** text. Discovery is independent of driver version, whole-DLL hash, and memory address.
+3. For each copy this GPU can run, it first checks whether the full PTX matches the SHA-256 of a kernel verified to handle peak brightness natively. Every other copy must contain the 18 Oklab in-gamut tests against `1.001`, their `-0.001` tests, and the final `min(c, 1.0)` clamps on the same candidate channels. A mismatch rejects the whole patch.
+4. After preloading the modules, it checks each usable copy in memory and changes the tolerance to `2.001` and the clamp to `2.0` in kernels with the fixed ceiling. In 635.05 it changes 36 constants in each of the two SM80 CUBIN copies and verifies both driver-managed PTX copies without writing to them.
 5. Every write is verified by readback. If any step fails, all modified bytes and memory protections in both modules are rolled back automatically.
 
 ```mermaid
 flowchart LR
   A[Game loads renamed DLL or ASI] --> B[First API call / InitializeASI]
   B --> C[Scan nvAIHDRx.dll and nvwgf2umx.dll on disk for truehdr_drtm CUBIN/PTX]
-  C --> D[Locate the Oklab tolerance tests and ceiling clamps; reject any mismatch]
+  C --> D[Verify native-peak PTX or locate the Oklab tolerance tests and clamps]
   D --> E[Preload modules and patch the located constants to 2000 nits]
   E --> F[Readback check and flush instruction cache]
   F --> G[Forward calls to real System32 DLL]
@@ -106,7 +106,8 @@ The build script:
 
 ## Compatibility & Safety
 
-- Not tied to a driver version. The same binary was verified with NVIDIA **616.92, 617.42, 621.01, and 621.14** x64. Every kernel copy those drivers contain is byte-identical across them (616.92 and 617.42 have no PTX copy yet); only the locations changed.
-- A future driver that recompiles the kernel is still patched when the code keeps the same structure (reported as `tier=structural`). If the structure differs, the DLL refuses to patch and still forwards normal system DLL calls cleanly.
+- Verified NVIDIA x64 drivers include **616.92, 617.42, 621.01, 621.14, and 635.05**. Kernel copies shared by the first four versions are byte-identical. PTX first appeared in 621.01.
+- In **635.05**, the SM80 CUBIN still clips highlights and the PTX handles the requested peak natively. On first initialization the log reports `2 written, 0 already patched` and `native_peak=2`. With a 2000-nit request on an RTX 4080 Laptop GPU, both the patched CUBIN and the stock PTX produced **1999.86 nits** of scRGB white.
+- Recompiled fixed-ceiling kernels qualify for `tier=structural` when their gamut checks and clamps match. Driver-managed PTX requires an exact match to a validated copy. An unrecognized usable kernel rejects the entire patch and ordinary system DLL forwarding continues.
 - Requires an **Ada (`SM 8.9`)** GPU, as before.
 - After a driver update, `python tools/carrier_locator.py` shows what the DLL will do with the installed driver, and `python tools/carrier_locator.py --cuda-ab` (requires `numpy`) repeats the highlight check in a separate CUDA process.

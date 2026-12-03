@@ -206,7 +206,7 @@ bool PatchPreloadedModules(const std::filesystem::path& directory) {
     }
     for (auto& carrier : carriers) {
       if (!carrier.usable) continue;
-      if (carrier.state != CarrierState::kOriginal) {
+      if (carrier.state != CarrierState::kOriginal && carrier.state != CarrierState::kNativePeak) {
         ProxyTrace() << "REJECTED: a carrier this GPU can execute is "
                      << (carrier.state == CarrierState::kPatched ? "already modified in the driver file"
                                                                  : "not structurally recognized")
@@ -214,18 +214,20 @@ bool PatchPreloadedModules(const std::filesystem::path& directory) {
         return false;
       }
       PlannedCarrier planned{carrier, {carrier.view, carrier.view + carrier.size}, {}};
-      auto patched = BuildPatchedCarrier(carrier, planned.original.data(), peak);
-      if (!patched) {
-        ProxyTrace() << "REJECTED: could not build the patched carrier; nothing was loaded\n";
-        return false;
-      }
-      if (carrier.known && Sha256Hex(patched->data(), patched->size()) != carrier.known->patched) {
-        ProxyTrace() << "REJECTED: the patch of a validated carrier does not reproduce the validated "
-                        "result; nothing was loaded\n";
-        return false;
+      if (carrier.state == CarrierState::kOriginal) {
+        auto patched = BuildPatchedCarrier(carrier, planned.original.data(), peak);
+        if (!patched) {
+          ProxyTrace() << "REJECTED: could not build the patched carrier; nothing was loaded\n";
+          return false;
+        }
+        if (carrier.known && Sha256Hex(patched->data(), patched->size()) != carrier.known->patched) {
+          ProxyTrace() << "REJECTED: the patch of a validated carrier does not reproduce the validated "
+                          "result; nothing was loaded\n";
+          return false;
+        }
+        planned.patched = std::move(*patched);
       }
       structural += carrier.known ? 0 : 1;
-      planned.patched = std::move(*patched);
       planned.carrier.view = nullptr;  // the file view is unmapped when this scope ends
       plan.carriers.push_back(std::move(planned));
     }
@@ -242,6 +244,7 @@ bool PatchPreloadedModules(const std::filesystem::path& directory) {
 
   std::vector<CarrierWrite> writes;
   std::size_t already = 0;
+  std::size_t nativePeak = 0;
   for (const auto& plan : plans) {
     if (plan.carriers.empty()) continue;
     const bool wasLoaded = GetModuleHandleW(plan.name) != nullptr;
@@ -264,12 +267,19 @@ bool PatchPreloadedModules(const std::filesystem::path& directory) {
         return false;
       }
       if (current == planned.original) {
+        if (carrier.state == CarrierState::kNativePeak) {
+          ++nativePeak;
+          continue;
+        }
         writes.push_back({label, address, planned.original, planned.patched});
-      } else if (current == planned.patched) {
+      } else if (carrier.state == CarrierState::kOriginal && current == planned.patched) {
         ++already;
       } else {
         ProxyTrace() << "REJECTED: loaded " << label
-                     << " differs from the driver file and from the target patch; no writes\n";
+                     << (carrier.state == CarrierState::kNativePeak
+                             ? " differs from the validated native-peak PTX"
+                             : " differs from the driver file and from the target patch")
+                     << "; no writes\n";
         return false;
       }
     }
@@ -286,7 +296,8 @@ bool PatchPreloadedModules(const std::filesystem::path& directory) {
                                     " carrier(s) not byte-identical to a validated release)"
                               : std::string("known"))
                << "; carriers=" << usable << " (" << writes.size() << " written, " << already
-               << " already patched); requires initialization before first HDR use.\n";
+               << " already patched); native_peak=" << nativePeak
+               << "; requires initialization before first HDR use.\n";
   return true;
 }
 

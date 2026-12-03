@@ -8,7 +8,7 @@ offline check after a driver update:
 
     python tools/carrier_locator.py                 # active driver, summary
     python tools/carrier_locator.py --json out.json  # machine-readable result
-    python tools/carrier_locator.py --cuda-ab        # plus CUDA A/B of the patched carriers (numpy)
+    python tools/carrier_locator.py --cuda-ab        # measure patched and driver-managed peaks (numpy)
 
 Nothing here writes to driver files or to any other process.
 """
@@ -33,6 +33,8 @@ KNOWN = {  # original SHA-256 -> (label, SHA-256 after the 2000-nit patch)
     "d41d157c91be935c2a84217bb38686d140bcfde70606f640aeeaba8aa0c56776":
         ("validated PTX", "972d512e0ae905ea9dca21d4314f02139479b581111d1983aa4ddc6155bb94b5"),
 }
+# The 635.05 PTX already follows the requested peak in both scRGB and PQ.
+NATIVE_PEAK_PTX = "fba1874710a46b492b231b1584b7a3b62c6c86221c1e3f8bdd36e9d0f2050e06"
 DRTM_TEXT = b".text.truehdr_drtm"
 PTX_ENTRY = b".entry truehdr_drtm("
 OP_FSETP, OP_FSEL, OP_FMNMX = 0x80B, 0x808, 0x809
@@ -389,7 +391,9 @@ def classify(carrier: dict, nits: int = CEILING_NITS) -> dict:
     result = dict(kind=carrier["kind"], rva=carrier["rva"], size=carrier["size"], sm=carrier["sm"],
                   abi=carrier["abi"], usable=usable_on(carrier), sha256=sha256(blob), state="invalid",
                   sites=[], idiom="", reason=carrier["reason"], known=None, patched_sha256=None)
-    if not carrier["reason"]:
+    if not carrier["reason"] and result["kind"] == "PTX" and result["sha256"] == NATIVE_PEAK_PTX:
+        result.update(state="native_peak", known="validated native-peak PTX")
+    elif not carrier["reason"]:
         locate = ((lambda k: locate_sass(blob, carrier["code"][0], carrier["code"][1], k))
                   if carrier["kind"] == "CUBIN" else (lambda k: locate_ptx(blob, carrier["code"][0], k)))
         try:
@@ -414,6 +418,8 @@ def classify(carrier: dict, nits: int = CEILING_NITS) -> dict:
 
 
 def build_patched(blob: bytes, result: dict, nits: int) -> bytes:
+    if result["state"] != "original" or not result["sites"]:
+        raise Reject("only an original carrier with located patch sites can be patched")
     out = bytearray(blob)
     target = target_constants(nits)
     for offset, tolerance in result["sites"]:
@@ -479,7 +485,7 @@ def luminance(out, pq: bool):
 
 
 def cuda_ab(results: list[dict]) -> list[dict]:
-    """Requested 700/1000/1260/2000 nits, scRGB and PQ, original vs patched, per usable carrier."""
+    """Measure each usable kernel at four peaks in scRGB and PQ, including native-peak PTX."""
     import numpy as np
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from ptx_cuda_probe import Lab
@@ -491,23 +497,30 @@ def cuda_ab(results: list[dict]) -> list[dict]:
         lab.upload(ramp)
         seen = set()
         for result in results:
-            if not result["usable"] or result["state"] != "original" or result["sha256"] in seen:
+            if (not result["usable"] or result["state"] not in ("original", "native_peak")
+                    or result["sha256"] in seen):
                 continue
             seen.add(result["sha256"])
-            original, patched = lab.load(result["bytes"]), lab.load(result["patched"])
+            original = lab.load(result["bytes"])
+            patched = lab.load(result["patched"]) if result["state"] == "original" else None
             for requested in (700, 1000, 1260, 2000):
                 for pq in (False, True):
                     params = lab.params(path=1, peak=requested, flag42=1, flag43=int(pq), pq=pq)
-                    before, after = lab.run(original, params), lab.run(patched, params)
-                    y0, y1 = luminance(before, pq), luminance(after, pq)
-                    rows.append(dict(carrier=f"{result['kind']} sm{result['sm']} {result['sha256'][:16]}",
-                                     requested=requested, output="PQ" if pq else "scRGB",
-                                     original_white=round(float(y0[-1]), 3),
-                                     patched_white=round(float(y1[-1]), 3),
-                                     original_top19_levels=int(len(np.unique(y0[-19:]))),
-                                     patched_top19_levels=int(len(np.unique(y1[-19:]))),
-                                     finite=bool(np.isfinite(after).all()),
-                                     unchanged_below_1000=bool(requested > 1000 or np.array_equal(before, after))))
+                    before = lab.run(original, params)
+                    y0 = luminance(before, pq)
+                    row = dict(carrier=f"{result['kind']} sm{result['sm']} {result['sha256'][:16]}",
+                               state=result["state"], requested=requested, output="PQ" if pq else "scRGB",
+                               original_white=round(float(y0[-1]), 3),
+                               original_top19_levels=int(len(np.unique(y0[-19:]))),
+                               finite=bool(np.isfinite(before).all()))
+                    if patched is not None:
+                        after = lab.run(patched, params)
+                        y1 = luminance(after, pq)
+                        row.update(patched_white=round(float(y1[-1]), 3),
+                                   patched_top19_levels=int(len(np.unique(y1[-19:]))),
+                                   finite=row["finite"] and bool(np.isfinite(after).all()),
+                                   unchanged_below_1000=bool(requested > 1000 or np.array_equal(before, after)))
+                    rows.append(row)
     finally:
         lab.close()
     return rows
@@ -518,7 +531,7 @@ def main() -> int:
     parser.add_argument("paths", nargs="*", type=Path,
                         help="driver DLLs or bare CUBIN/PTX files (default: the active driver's two modules)")
     parser.add_argument("--json", type=Path, help="write the full result as JSON")
-    parser.add_argument("--cuda-ab", action="store_true", help="run the patched carriers in an owned CUDA context")
+    parser.add_argument("--cuda-ab", action="store_true", help="measure patched and driver-managed peaks on the GPU")
     args = parser.parse_args()
     paths = args.paths or [active_driver_dir() / name for name in ("nvAIHDRx.dll", "nvwgf2umx.dll")]
     report, all_results = [], []
@@ -528,18 +541,32 @@ def main() -> int:
         report.append(dict(file=str(path), carriers=[public(r) for r in results]))
         print(path)
         for r in results:
-            sites = f"{len(r['sites'])} sites ({r['idiom']})" if r["state"] != "invalid" else r["reason"]
+            if r["state"] == "native_peak":
+                sites = "driver-managed peak, no write"
+            elif r["state"] == "invalid":
+                sites = r["reason"]
+            else:
+                sites = f"{len(r['sites'])} sites ({r['idiom']})"
             tier = "" if r["state"] == "invalid" else (" tier=known" if r["known"] else " tier=structural")
             print(f"  {r['kind']:5s} sm{r['sm']:<4d} rva=0x{r['rva']:x} size={r['size']} {r['sha256'][:16]} "
                   f"{r['state']}{tier}: {sites}{'' if r['usable'] else ' (not executable on SM 8.9)'}")
     usable = [r for r in all_results if r["usable"]]
-    verdict = ("PATCHABLE" if usable and all(r["state"] == "original" for r in usable)
-               else "REJECTED")
+    patchable = sum(r["state"] == "original" for r in usable)
+    native = sum(r["state"] == "native_peak" for r in usable)
+    verdict = "REJECTED"
+    if usable and patchable + native == len(usable):
+        verdict = "PATCHABLE" if patchable else "NATIVE_PEAK"
     print(f"Verdict for the proxy on SM 8.9: {verdict}; usable carriers={len(usable)}, "
+          f"to patch={patchable}, native_peak={native}, "
           f"structural={sum(1 for r in usable if r['state'] == 'original' and not r['known'])}")
     if args.cuda_ab:
         rows = cuda_ab(all_results)
         for row in rows:
+            if row["state"] == "native_peak":
+                print(f"  Native {row['carrier']} {row['requested']:5d} {row['output']:5s} "
+                      f"white {row['original_white']:9.3f}; top19 levels {row['original_top19_levels']:2d}; "
+                      f"finite={row['finite']}")
+                continue
             print(f"  A/B {row['carrier']} {row['requested']:5d} {row['output']:5s} "
                   f"white {row['original_white']:9.3f} -> {row['patched_white']:9.3f}; top19 levels "
                   f"{row['original_top19_levels']:2d} -> {row['patched_top19_levels']:2d}; finite={row['finite']} "
@@ -547,7 +574,7 @@ def main() -> int:
         report.append(dict(cuda_ab=rows))
     if args.json:
         args.json.write_text(json.dumps(report, indent=1) + "\n", encoding="utf-8")
-    return 0 if verdict == "PATCHABLE" else 1
+    return 1 if verdict == "REJECTED" else 0
 
 
 if __name__ == "__main__":

@@ -3,9 +3,9 @@
 #pragma once
 // Shared, driver-version-independent kernel discovery, validation and patch
 // transaction. Nothing is pinned to RVAs, file offsets or driver file hashes:
-// every truehdr_drtm CUBIN/PTX carrier is located by content, and its patch
-// sites are derived from the code itself. Any deviation from the expected
-// structure rejects the whole patch.
+// every truehdr_drtm CUBIN/PTX carrier is located by content. Verified
+// driver-managed PTX needs no write. All other usable carriers must match
+// the expected gamut checks and clamps before any patch is applied.
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -56,8 +56,8 @@
 namespace {
 
 constexpr int kUnlockCeilingNits = 2000;
-// EnsureCuda89() admits only SM 8.9 devices. Carriers such a device can execute
-// are patched: SM 8.x CUBINs up to 8.9, and PTX whose target is at most sm_89.
+// EnsureCuda89() admits only SM 8.9 devices. Verify SM 8.x CUBINs up to 8.9
+// and PTX whose target is at most sm_89.
 constexpr int kSupportedSm = 89;
 
 constexpr DWORD kProcessAccess = PROCESS_QUERY_INFORMATION | PROCESS_VM_READ |
@@ -365,7 +365,16 @@ CeilingConstants TargetConstants(int nits) {
 }
 
 enum class CarrierKind { kCubin, kPtx };
-enum class CarrierState { kInvalid, kOriginal, kPatched };
+enum class CarrierState { kInvalid, kOriginal, kPatched, kNativePeak };
+
+const char* CarrierStateName(CarrierState state) {
+  switch (state) {
+    case CarrierState::kOriginal: return "original";
+    case CarrierState::kPatched: return "patched";
+    case CarrierState::kNativePeak: return "native_peak";
+    default: return "invalid";
+  }
+}
 
 struct PatchSite {
   std::uint32_t offset;  // byte offset from the carrier start
@@ -375,7 +384,7 @@ struct PatchSite {
 struct KnownCarrier {
   const char* label;
   const char* original;  // SHA-256 of the unmodified carrier
-  const char* patched;   // SHA-256 after the kUnlockCeilingNits patch
+  const char* patched;   // SHA-256 after the patch, or nullptr for driver-managed peak
 };
 
 // Carriers whose patched form passed the real HDR A/B in this project
@@ -390,6 +399,11 @@ constexpr std::array<KnownCarrier, 2> kKnownCarriers = {{
     {"validated PTX", "d41d157c91be935c2a84217bb38686d140bcfde70606f640aeeaba8aa0c56776",
      "972d512e0ae905ea9dca21d4314f02139479b581111d1983aa4ddc6155bb94b5"},
 }};
+
+// 635.05 PTX computes the gamut bound from the requested peak. Its unmodified
+// scRGB and PQ output was verified through 2000 nits. The sm80 CUBIN still clips.
+constexpr KnownCarrier kNativePeakPtx{
+    "validated native-peak PTX", "fba1874710a46b492b231b1584b7a3b62c6c86221c1e3f8bdd36e9d0f2050e06", nullptr};
 
 struct Carrier {
   CarrierKind kind = CarrierKind::kCubin;
@@ -941,12 +955,18 @@ bool UsableOn(const Carrier& carrier, int deviceSm) {
   return carrier.sm / 10 == deviceSm / 10 && carrier.sm <= deviceSm;
 }
 
-// Classifies a scanned carrier as original, patched to peakNits, or invalid.
+// Distinguishes an original fixed ceiling, our patch, verified driver-managed
+// peak brightness, and unrecognized code.
 // carrier.view must still be mapped.
 void ClassifyCarrier(Carrier& carrier, int peakNits) {
   carrier.sha256 = Sha256Hex(carrier.view, carrier.size);
   if (!carrier.reason.empty()) {
     carrier.state = CarrierState::kInvalid;
+    return;
+  }
+  if (carrier.kind == CarrierKind::kPtx && carrier.sha256 == kNativePeakPtx.original) {
+    carrier.state = CarrierState::kNativePeak;
+    carrier.known = &kNativePeakPtx;
     return;
   }
   const auto locate = [&](const CeilingConstants& k, std::string& why) {
@@ -1012,13 +1032,15 @@ std::string DescribeCarrier(const Carrier& carrier) {
   }
   out << " rva=0x" << std::hex << carrier.rva << std::dec << " size=" << carrier.size;
   if (!carrier.sha256.empty()) out << " sha256=" << carrier.sha256.substr(0, 16);
+  out << " state=" << CarrierStateName(carrier.state);
   if (carrier.state == CarrierState::kInvalid) {
-    out << " state=invalid reason=\"" << carrier.reason << '"';
+    out << " reason=\"" << carrier.reason << '"';
+  } else if (carrier.state == CarrierState::kNativePeak) {
+    out << " sites=0 tier=known";
   } else {
     const auto tolerance = std::count_if(carrier.sites.begin(), carrier.sites.end(),
                                          [](const PatchSite& s) { return s.tolerance; });
-    out << " state=" << (carrier.state == CarrierState::kOriginal ? "original" : "patched")
-        << " sites=" << carrier.sites.size() << " (" << tolerance << " tolerance + "
+    out << " sites=" << carrier.sites.size() << " (" << tolerance << " tolerance + "
         << carrier.sites.size() - tolerance << " ceiling, " << carrier.idiom << ") tier="
         << (carrier.known ? "known" : "structural");
   }
